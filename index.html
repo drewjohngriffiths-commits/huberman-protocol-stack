@@ -7,9 +7,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-   <style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{color-scheme:dark;--bg:#0a0a0a;--surface:#141414;--sunk:#1a1a1a;--ink:#f4f4f4;--ink-soft:#d0d0d0;--muted:#888;--line:#2a2a2a;--line-s:#3a3a3a;--red:#dc2626;--red-ink:#fca5a5;--red-soft:#2a1414;--gold:#f59e0b;--green:#10b981;--radius:6px;--radius-lg:12px}
 html,body{min-height:100%;background:var(--bg);color:var(--ink);font-family:'Inter',system-ui,sans-serif;font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
@@ -129,6 +128,8 @@ button.primary:active{transform:translateY(1px)}
 .supp-name{font-family:'Oswald',sans-serif;font-size:14px;font-weight:700;text-transform:uppercase;color:#fff;line-height:1.1;letter-spacing:.005em}
 .supp-dose{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--red-ink);margin-bottom:5px;font-weight:600}
 .supp-note{font-size:12.5px;color:var(--ink-soft);line-height:1.5}
+.supp-covers{margin-top:8px;padding-top:6px;border-top:1px dashed var(--line);font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#6ee7b7;letter-spacing:.02em;font-weight:500}
+.pdf-export .supp-covers{color:#065f46 !important;border-top:1px dashed #ccc !important}
 .ev-caution{background:#3f2606;color:#fbbf24;border:1px solid #92400e}
 
 /* Standing tips panel */
@@ -1424,10 +1425,61 @@ function renderSuppsBlock(inputs, goalLabel) {
   const originallyHadSupps = ORIGINAL_BUDGET !== 'free' && !inputs.skip.includes('supps');
   const switchedUp = !originallyHadSupps && inputs.budget !== 'free';
 
-  // Merge supps from every selected goal, dedupe by name (primary's note wins)
-  const seen = new Set();
-  const merged = goals.flatMap(g => SUPPS[g] || [])
-    .filter(s => { if (seen.has(s.name)) return false; seen.add(s.name); return true; });
+  // Canonical key so "Omega-3", "Omega-3 (EPA + DHA)" and "Omega-3 (EPA-dominant)"
+  // all dedupe to one entry. Likewise "Vitamin D3", "Vitamin D3 (if deficient)" and
+  // "Vitamin D3 + K2".
+  const canonical = (name) => {
+    const n = name.toLowerCase();
+    const map = [
+      [/omega[-\s]?3/, 'omega-3'],
+      [/vitamin\s*d/, 'vitamin-d'],
+      [/magnesium/, 'magnesium'],
+      [/creatine/, 'creatine'],
+      [/protein/, 'protein'],
+      [/caffeine/, 'caffeine'],
+      [/ashwagandha/, 'ashwagandha'],
+      [/l[-\s]?theanine|theanine/, 'l-theanine'],
+      [/rhodiola/, 'rhodiola'],
+      [/beta[-\s]?alanine/, 'beta-alanine'],
+      [/alpha[-\s]?gpc/, 'alpha-gpc'],
+      [/l[-\s]?tyrosine|tyrosine/, 'l-tyrosine'],
+      [/glycine|glynac/, 'glycine'],
+      [/zinc/, 'zinc'],
+      [/boron/, 'boron'],
+      [/saffron/, 'saffron'],
+      [/apigenin/, 'apigenin'],
+      [/berberine/, 'berberine'],
+      [/lion[^a-z]*mane/, 'lions-mane'],
+      [/phosphatidylserine/, 'phosphatidylserine'],
+      [/mucuna/, 'mucuna'],
+      [/melatonin/, 'melatonin'],
+      [/tongkat|fadogia/, 'tongkat-fadogia'],
+      [/^skip:/, 'skip:' + n.replace(/^skip:\s*/, '').split(/\s+/).slice(0,3).join('-')],
+    ];
+    for (const [pat, key] of map) { if (pat.test(n)) return key; }
+    return n.substring(0, 24);
+  };
+  const evRank = {strong: 4, moderate: 3, emerging: 2, caution: 1};
+  const bucket = new Map(); // canonical key -> {entry, goals: Set}
+  goals.forEach(g => {
+    (SUPPS[g] || []).forEach(s => {
+      const key = canonical(s.name);
+      const existing = bucket.get(key);
+      if (!existing) {
+        bucket.set(key, {entry: s, goals: new Set([g])});
+      } else {
+        existing.goals.add(g);
+        // If the new entry has stronger evidence, upgrade to it
+        if ((evRank[s.ev] || 0) > (evRank[existing.entry.ev] || 0)) {
+          existing.entry = s;
+        }
+      }
+    });
+  });
+  const merged = [...bucket.values()].map(({entry, goals: gSet}) => ({
+    ...entry,
+    coversGoals: gSet.size > 1 ? [...gSet] : null
+  }));
 
   return `
     <div class="stack-title">Supplement stack for ${goalLabel.toLowerCase()}</div>
@@ -1441,6 +1493,7 @@ function renderSuppsBlock(inputs, goalLabel) {
           </div>
           <div class="supp-dose">${s.dose}</div>
           <div class="supp-note">${s.note}</div>
+          ${s.coversGoals ? `<div class="supp-covers">Covers: ${s.coversGoals.map(g => HC_GOAL_LABELS[g] || g).join(' + ')} - one supplement, multiple goals.</div>` : ''}
         </div>
       `).join('')}
     </div>`;
